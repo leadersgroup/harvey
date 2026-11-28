@@ -18,8 +18,9 @@ mounted at `/data`.
 |---|---|
 | `CLAUDE_CODE_OAUTH_TOKEN` | Claude Pro/Max sign-in. Create it on your own computer with `claude setup-token`. No API key is used; `ANTHROPIC_API_KEY` is ignored on purpose. |
 | `HEARTBEAT_MINUTES` | Minutes between cycles, applied to the config on every boot (30). |
-| `QUIET_HOURS` | Hours Sellbird sleeps, as `17:00-09:00` in `usage.quiet_hours.timezone`, applied on every boot. |
+| `QUIET_HOURS` | Hours Sellbird sleeps, as `17:00-09:00` in `usage.quiet_hours.timezone`, applied on every boot. `00:00-00:00` (same start and end) turns quiet hours off. |
 | `QUIET_WEEKENDS` | `1` to sleep all of Saturday and Sunday too, `0` to work weekends. |
+| `REOON_DAILY_LIMIT` | Most Reoon verification checks per day (UTC). Blank or `0` means no cap. |
 | `DASHBOARD_LOGIN_EMAIL` | The one email allowed to sign in to the dashboard. |
 | `DASHBOARD_LOGIN_PASSWORD_HASH` | Its starting password, as a hash from `python railway/login_server.py hash`. |
 | `LOGIN_SESSION_HOURS` | How long a sign-in lasts (12). |

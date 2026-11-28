@@ -46,7 +46,8 @@ from sellbird.collectors.fit import industry_fit
 from sellbird.collectors.profile import _reads_like_title, looks_like_challenge
 from sellbird.config import SellbirdConfig, EnvConfig
 from sellbird.integrations.email_finder import (
-    DEFAULT_PATTERN, SMALL_BUSINESS_PATTERN, addresses_next_to_names, find_email,
+    DEFAULT_PATTERN, SMALL_BUSINESS_PATTERN, addresses_next_to_names, bind_reoon_usage,
+    find_email,
     infer_pattern_from_email, initials_fit, reoon_ran_out, site_email_evidence,
     verification_paused, verify_published_address,
 )
@@ -254,6 +255,7 @@ class Scout:
 
         # No verifier credit: a contact found now could only be saved with an
         # unconfirmed guess, which is never sent. Wait for the daily reset.
+        await bind_reoon_usage(self.state)
         paused = await verification_paused(self.env)
         if paused:
             await self.state.set_setting(VERIFICATION_PAUSED_KEY, paused)

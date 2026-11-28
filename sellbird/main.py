@@ -66,6 +66,8 @@ def in_quiet_hours(config: SellbirdConfig) -> bool:
     now = moment.time()
     start = time.fromisoformat(qh.start)
     end = time.fromisoformat(qh.end)
+    if start == end:
+        return False  # same start and end: no quiet hours
 
     if start <= end:
         return start <= now <= end

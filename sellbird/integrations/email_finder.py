@@ -599,6 +599,9 @@ async def verification_paused(env) -> str:
     others = (getattr(env, "zerobounce_api_key", "") if env else "") or _hunter_api_key()
     if not reoon or others:
         return ""
+    if reoon_daily_limit_reached():
+        return (f"Reoon's daily limit (REOON_DAILY_LIMIT={_reoon_daily_limit()}) "
+                "is used up; Harvey waits for tomorrow's")
     left = await reoon_credits(reoon)
     if left is None:
         return ""       # can't tell: don't stop on a hiccup
@@ -610,8 +613,72 @@ async def verification_paused(env) -> str:
 
 
 def reoon_ran_out() -> bool:
-    """Did a check this run come back "not enough credits"?"""
-    return _REOON_EMPTY["empty"]
+    """Did a check this run come back "not enough credits", or has today's
+    REOON_DAILY_LIMIT been spent?"""
+    return _REOON_EMPTY["empty"] or reoon_daily_limit_reached()
+
+
+# ── Reoon daily cap ──
+# REOON_DAILY_LIMIT caps how many Reoon checks Sellbird makes per UTC day,
+# whatever credit the account has. Blank or 0 means no cap. The count lives
+# in the state store (bound by Scout each cycle) so restarts don't reset it.
+
+_REOON_USAGE = {"state": None, "day": "", "used": 0}
+
+
+def _reoon_daily_limit() -> int:
+    raw = os.getenv("REOON_DAILY_LIMIT", "").strip()
+    try:
+        return max(int(raw), 0) if raw else 0
+    except ValueError:
+        return 0
+
+
+def _reoon_today() -> str:
+    return f"{datetime.now(timezone.utc):%Y-%m-%d}"
+
+
+def _reoon_usage_key(day: str) -> str:
+    return f"reoon_daily_count:{day}"
+
+
+async def bind_reoon_usage(state) -> None:
+    """Load today's Reoon count from the state store and keep counting there."""
+    _REOON_USAGE["state"] = state
+    day = _reoon_today()
+    used = 0
+    if state is not None:
+        try:
+            used = int(await state.get_setting(_reoon_usage_key(day), "0") or "0")
+        except Exception as e:
+            logger.debug(f"Reoon usage read failed: {e}")
+            used = _REOON_USAGE["used"] if _REOON_USAGE["day"] == day else 0
+    _REOON_USAGE.update(day=day, used=used)
+
+
+def reoon_daily_limit_reached() -> bool:
+    limit = _reoon_daily_limit()
+    if not limit:
+        return False
+    day = _reoon_today()
+    if _REOON_USAGE["day"] != day:
+        _REOON_USAGE.update(day=day, used=0)
+    return _REOON_USAGE["used"] >= limit
+
+
+async def _record_reoon_check() -> None:
+    """Count one Reoon check. Called before the request, so a call that
+    fails mid-flight still counts against the cap."""
+    day = _reoon_today()
+    if _REOON_USAGE["day"] != day:
+        _REOON_USAGE.update(day=day, used=0)
+    _REOON_USAGE["used"] += 1
+    state = _REOON_USAGE["state"]
+    if state is not None:
+        try:
+            await state.increment_setting(_reoon_usage_key(day))
+        except Exception as e:
+            logger.debug(f"Reoon usage write failed: {e}")
 
 
 async def verify_reoon(email: str, api_key: str) -> Optional[dict]:
@@ -623,6 +690,9 @@ async def verify_reoon(email: str, api_key: str) -> Optional[dict]:
     deliverable verdict; a 'role_account' (info@, office@) counts as valid
     only when Reoon also reports it deliverable.
     """
+    if reoon_daily_limit_reached():
+        return None
+    await _record_reoon_check()
     try:
         async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
             resp = await client.get(

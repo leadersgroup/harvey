@@ -39,7 +39,12 @@ NOT_THE_BUSINESS = re.compile(
     r"(?i)\b(?:book a demo|request a demo|schedule a demo|start (?:your )?free trial|free trial|"
     r"pricing plans|saas|software for|platform for|api docs|for law firms|for attorneys|"
     r"breaking news|subscribe to (?:our )?newsletter|member fdic|credit union|"
-    r"bar association|state bar|501\(c\)\(3\))\b")
+    r"bar association|state bar|501\(c\)\(3\)|"
+    r"(?:law firm|legal|attorney) marketing|marketing (?:agency )?for (?:law firms|lawyers|attorneys)|"
+    r"seo for (?:law firms|lawyers|attorneys)|for (?:estate planning )?(?:law firms|lawyers|attorneys)|"
+    r"for financial advis[oe]rs|attorney search|legal (?:recruit(?:er|ers|ing)|staffing)|"
+    r"lawyer recruit(?:er|ers|ing)|find a (?:lawyer|attorney)|(?:lawyer|attorney|law firm) directory|"
+    r"get listed|claim your (?:listing|profile)|top[- ]rated (?:lawyers|attorneys))\b")
 
 
 def families(industries) -> list[str]:

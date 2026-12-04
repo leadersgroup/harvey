@@ -97,6 +97,10 @@ MAX_SITE_PAGES = 6
 # Every request Scout makes for one company — homepage variants, menu pages,
 # inbox pages, the check that a second domain is theirs — shares this cap.
 MAX_SITE_FETCHES = 10
+# Pages tried for a company's address when none it already showed has one.
+LOCATION_PATHS = ("/contact", "/contact-us", "/locations", "/office", "/about")
+# Companies Scout looks up a location for per cycle (_locate_held).
+LOCATE_PER_CYCLE = 3
 FALLBACK_SITE_PATHS = ("/about", "/about-us", "/team", "/our-team", "/contact", "/contact-us")
 # Named decision makers taken from one company per visit, likeliest first.
 MAX_CONTACTS_PER_COMPANY = 2
@@ -309,6 +313,10 @@ class Scout:
         if self.config.channels.linkedin.enabled and self.env.linkedin_email:
             strategies.append(("profile_search", self._prospect_via_profile_search))
         strategies.append(("company_discovery", self._prospect_via_company_discovery))
+        # Companies whose people were found but whose location never was:
+        # compliance.allowed_countries holds them until it is. Free (their
+        # own site), a few a cycle.
+        strategies.append(("locate_held", self._locate_held))
 
         for name, strategy in strategies:
             if reoon_ran_out():
@@ -1537,7 +1545,128 @@ Respond ONLY with the JSON array."""
         if fits is False:
             logger.info(f"Scout: skipped {domain}: {reason}.")
             return False
+        if fits and await self._serves_the_industry(domain, text) is True:
+            return False
         return True
+
+    async def _serves_the_industry(self, domain: str, text: str) -> bool | None:
+        """Does Claude read this site as a business that sells *to* the ICP
+        (a marketing agency, recruiter, directory, software vendor, trade
+        group, publisher) rather than one of it? True to skip it; None when
+        Claude can't say, which lets it through. Asked once per company."""
+        cache = self.__dict__.setdefault("_vendor_verdicts", {})
+        if domain in cache:
+            return cache[domain]
+        icp = getattr(getattr(self, "config", None), "icp", None)
+        industries = ", ".join(getattr(icp, "industries", None) or [])
+        prompt = f"""A search for these industries found this company's website: {industries}.
+
+Decide whether the company IS one of those businesses, serving its own clients
+(for example a law firm with attorneys and practice areas, or an advisory firm
+managing client money), or a business that sells TO them: a marketing or SEO
+agency, recruiter or staffing firm, directory or ranking site, software or
+platform vendor, publisher, course or membership organization, or association.
+
+Website text ({domain}):
+{fence(text[:3000], "company website")}
+
+{UNTRUSTED_RULE}
+
+Return JSON: {{"is_the_business": true or false, "kind": "a few words"}}"""
+        verdict = None
+        try:
+            result = await self.brain.think_json(
+                prompt, session_id="sellbird-scout-fit", agent="scout", task="fit_check")
+            if isinstance(result, dict) and result.get("is_the_business") is False:
+                verdict = True
+                logger.info(f"Scout: skipped {domain}: sells to the industry "
+                            f"({str(result.get('kind') or 'not a firm')[:60]}).")
+            elif isinstance(result, dict) and result.get("is_the_business") is True:
+                verdict = False
+        except Exception as e:
+            logger.debug(f"Fit check for {domain} failed: {e}")
+        cache[domain] = verdict
+        return verdict
+
+    @staticmethod
+    def _location_from_pages(pages) -> str:
+        """The first location any of these (url, html) pages publishes."""
+        for _, html in pages:
+            try:
+                found = published_location(BeautifulSoup(html or "", "html.parser"))
+            except Exception:
+                found = ""
+            if found:
+                return found
+        return ""
+
+    async def _fill_location(self, company_id: str, domain: str) -> str:
+        """Where a company with no location on file says it is, from the
+        pages already read and, failing those, its contact page. Recorded
+        only from the site's own address, never from where a search aimed."""
+        company = await self.state.get_company(company_id) if company_id else None
+        if company is None:
+            return ""
+        if (company.location or "").strip():
+            return company.location
+        site = await self._read_site(domain)
+        found = self._location_from_pages(site.get("pages") or [])
+        base = site.get("base") or ""
+        norm = people_mod._norm_url
+        if not found and base:
+            for path in LOCATION_PATHS:
+                url = f"{base}{path}"
+                if norm(url) in site["tried"]:
+                    continue
+                site["tried"].add(norm(url))
+                resp = await self._site_fetch(site, url)
+                if resp is None:
+                    if site.get("fetches", 0) >= MAX_SITE_FETCHES or self.challenged(self._host(domain)):
+                        break
+                    continue
+                if self._host(str(getattr(resp, "url", "") or url)) != self._host(domain):
+                    continue
+                found = self._location_from_pages([(url, getattr(resp, "text", "") or "")])
+                if found:
+                    break
+        if found and await self.state.set_company_location(company_id, found):
+            logger.info(f"Scout: {domain} is in {found}")
+        return found
+
+    async def _locate_held(self) -> int:
+        """Find the location of companies whose people are waiting on it.
+        One that turns out not to be in the ICP's industries loses its
+        not-yet-contacted prospects instead. Each company is tried at most
+        once a week."""
+        if not list(getattr(getattr(self.config, "compliance", None), "allowed_countries", None) or []):
+            return 0
+        now = datetime.now(timezone.utc)
+        tried = 0
+        for row in await self.state.companies_missing_location(limit=25):
+            if tried >= LOCATE_PER_CYCLE:
+                break
+            key = f"location_tried:{row['id']}"
+            last = await self.state.get_setting(key)
+            if last:
+                try:
+                    if (now - datetime.fromisoformat(last)).days < 7:
+                        continue
+                except ValueError:
+                    pass
+            tried += 1
+            await self.state.set_setting(key, now.isoformat())
+            domain = row["domain"]
+            if not await self._fits_icp(domain):
+                dropped = await self.state.drop_new_prospects(row["id"])
+                if dropped:
+                    logger.info(f"Scout: {row.get('name') or domain} doesn't fit the ICP; "
+                                f"dropped {dropped} prospect(s) not yet emailed.")
+                continue
+            found = await self._fill_location(row["id"], domain)
+            if not found:
+                logger.info(f"Scout: {domain} doesn't publish an address Harvey can read; "
+                            "add its city to the company record to send to it.")
+        return 0
 
     async def _better_name(self, company_id: str, domain: str, name: str) -> str:
         """A stored name squashed from the domain ("Lgbs") or a search keyword
@@ -1874,6 +2003,10 @@ Respond ONLY with the JSON array."""
         """Team-page scrape → ICP-matched, email-resolved, deduped prospects."""
         if not await self._fits_icp(domain):
             return []
+        try:
+            await self._fill_location(company_id, domain)
+        except Exception as e:
+            logger.debug(f"Locating {domain} failed: {e}")
         try:
             team_members = await self._scrape_team_page(domain)
         except Exception as e:

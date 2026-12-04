@@ -1955,6 +1955,45 @@ class StateManager:
             )
             await db.commit()
 
+    async def set_company_location(self, company_id: str, location: str) -> bool:
+        """Record where a company is, only when nothing is on file yet.
+        Returns whether it was set."""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE companies SET location = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND COALESCE(TRIM(location), '') = ''",
+                (location, company_id),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def drop_new_prospects(self, company_id: str) -> int:
+        """Mark a company's not-yet-contacted prospects lost (the company
+        turned out not to fit the ICP). Returns how many."""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE prospects SET status = 'lost', updated_at = CURRENT_TIMESTAMP "
+                "WHERE company_id = ? AND status = 'new'",
+                (company_id,),
+            )
+            await db.commit()
+            return cur.rowcount or 0
+
+    async def companies_missing_location(self, limit: int = 5) -> list[dict]:
+        """Companies with someone to email but no location on file, so
+        compliance.allowed_countries can't place them. Newest first."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT c.id, c.domain, c.name FROM companies c "
+                "WHERE COALESCE(TRIM(c.location), '') = '' AND COALESCE(c.domain, '') != '' "
+                "AND EXISTS (SELECT 1 FROM prospects p WHERE p.company_id = c.id "
+                "AND COALESCE(p.email, '') != '') "
+                "ORDER BY c.created_at DESC LIMIT ?",
+                (limit,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
     async def rename_company(self, company_id: str, name: str):
         """Set a company's name, and the copy each of its prospects carries."""
         async with self._connect() as db:

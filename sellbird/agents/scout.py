@@ -62,6 +62,19 @@ logger = logging.getLogger("sellbird.scout")
 
 # Max queries per cycle to avoid rate limits
 MAX_QUERIES_PER_CYCLE = 3
+
+# A geography meaning the whole US is searched state by state (see
+# _company_query_pool); a country-wide search returns the same firms each time.
+US_ALIASES = {"united states", "us", "usa", "u.s", "u.s.a", "united states of america", "america"}
+US_STATE_NAMES = [
+    "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware",
+    "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky",
+    "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota", "Mississippi",
+    "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire", "New Jersey", "New Mexico",
+    "New York", "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon", "Pennsylvania",
+    "Rhode Island", "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont",
+    "Virginia", "Washington", "West Virginia", "Wisconsin", "Wyoming",
+]
 # Delay between search requests (seconds)
 SEARCH_DELAY = (2, 5)
 
@@ -1306,38 +1319,58 @@ class Scout:
         seen = set()
         return [d for d in domains if not (d in seen or seen.add(d))][:5]
 
-    def _build_company_search_queries(self) -> list[str]:
-        """Build search queries to find ICP-matching companies."""
-        queries = []
-        industries = self.config.icp.industries or [""]
-        geos = self.config.icp.geography or [""]
-        size = self.config.icp.company_size or ""
+    def _build_company_search_queries(self, cycle: int | None = None) -> list[str]:
+        """Build this cycle's searches for ICP-matching companies.
 
-        for industry in industries[:2]:
-            geo = geos[0] if geos else ""
+        The same few searches every cycle return the same companies, which are
+        all known after a day or two, so discovery dries up. Instead every
+        industry is crossed with every place (a country-wide geography such as
+        "United States" expands to its states) and a few phrasings, and each
+        cycle takes the next slice of that pool. The slice is picked from the
+        clock, so a restart carries on where it was rather than starting over.
+        """
+        pool = self._company_query_pool()
+        if not pool:
+            return []
+        if cycle is None:
+            cycle = int(datetime.now(timezone.utc).timestamp() // (30 * 60))
+        n = min(MAX_QUERIES_PER_CYCLE, len(pool))
+        start = (cycle * n) % len(pool)
+        return [pool[(start + i) % len(pool)] for i in range(n)]
 
-            parts = []
-            if industry:
-                parts.append(f'"{industry}"')
-            if geo:
-                parts.append(f'"{geo}"')
-            if size:
-                parts.append(f'"{size}"')
-            parts.append("company")
-            queries.append(" ".join(parts))
+    def _company_query_pool(self) -> list[str]:
+        """Every search the ICP allows, in a stable order that varies place first."""
+        industries = [i.strip() for i in (self.config.icp.industries or []) if i and i.strip()] or [""]
+        places: list[str] = []
+        for g in (self.config.icp.geography or []):
+            g = (g or "").strip()
+            if not g:
+                continue
+            places.extend(US_STATE_NAMES if g.lower().strip(". ") in US_ALIASES else [g])
+        places = list(dict.fromkeys(places)) or [""]
+        size = (self.config.icp.company_size or "").strip()
 
-            if geo and industry:
-                queries.append(f'top "{industry}" companies {geo}')
+        def phrasings(industry: str, place: str) -> list[str]:
+            if not industry:
+                return [f"companies in {place}"] if place else []
+            if not place:
+                return [f'"{industry}" company' + (f' "{size}"' if size else "")]
+            return [
+                f'"{industry}" {place}',
+                f"top {industry} in {place}",
+                f'{industry} {place} "contact us"',
+            ]
 
-        # Drop empties / dupes, cap to budget.
-        seen = set()
-        out = []
-        for q in queries:
-            q = q.strip()
-            if q and q != "company" and q not in seen:
-                seen.add(q)
-                out.append(q)
-        return out[:3]
+        pool: list[str] = []
+        # Phrasing is the outer loop and place the inner one, so consecutive
+        # cycles move across places and industries before repeating a phrasing.
+        for k in range(3):
+            for place in places:
+                for industry in industries:
+                    ps = phrasings(industry, place)
+                    if k < len(ps):
+                        pool.append(ps[k])
+        return list(dict.fromkeys(q for q in pool if q.strip()))
 
     async def _resolve_email(
         self, first_name: str, last_name: str, domain: str

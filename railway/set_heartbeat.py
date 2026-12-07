@@ -1,6 +1,7 @@
-"""Set usage.heartbeat_interval_minutes from HEARTBEAT_MINUTES, and
+"""Set usage.heartbeat_interval_minutes from HEARTBEAT_MINUTES,
 usage.quiet_hours from QUIET_HOURS ("17:00-09:00") and QUIET_WEEKENDS ("1"
-or "0"), on every boot.
+or "0"), and compliance.allowed_countries from ALLOWED_COUNTRIES ("US,CA",
+or "ANY" for no country rule), on every boot.
 
 Edits the text in place (no YAML round-trip) so comments and layout survive.
 Every config file present is updated, because the .local.yaml one replaces
@@ -87,6 +88,49 @@ def apply_quiet(text: str, start: str | None, end: str | None,
     return text[:match.end()] + "\n".join([lines[0]] + body + lines[body_end:])
 
 
+COUNTRIES_RE = re.compile(r"^(?P<indent>[ \t]*)allowed_countries[ \t]*:.*$", re.MULTILINE)
+
+
+def apply_countries(text: str, codes: list[str]) -> str:
+    """Set compliance.allowed_countries to ``codes`` ([] = no country rule),
+    replacing an inline value or a block list, adding it under compliance:
+    (or a new compliance: block) when there is none."""
+    value = "[" + ", ".join(f'"{c}"' for c in codes) + "]"
+    match = COUNTRIES_RE.search(text)
+    if match:
+        indent = len(match.group("indent"))
+        rest = text[match.end():].split("\n")
+        # rest[0] is "" (the line break after the key); drop a block list under it.
+        end = 1
+        while end < len(rest):
+            line = rest[end]
+            lead = len(line) - len(line.lstrip())
+            if line.strip().startswith("-") and lead >= indent:
+                end += 1
+                continue
+            break
+        new_line = f"{match.group('indent')}allowed_countries: {value}"
+        return text[:match.start()] + new_line + "\n".join([""] + rest[end:])
+    comp = re.search(r"^compliance\s*:\s*$", text, re.MULTILINE)
+    if comp:
+        return text[:comp.end()] + f"\n  allowed_countries: {value}" + text[comp.end():]
+    return text.rstrip("\n") + f"\n\ncompliance:\n  allowed_countries: {value}\n"
+
+
+def _countries_from_env():
+    raw = os.environ.get("ALLOWED_COUNTRIES", "").strip()
+    if not raw:
+        return None
+    if raw.upper() in ("ANY", "ALL", "NONE", "OFF"):
+        return []
+    codes = [c.strip().upper() for c in raw.replace(";", ",").split(",") if c.strip()]
+    codes = ["GB" if c == "UK" else "US" if c == "USA" else c for c in codes]
+    if not all(len(c) == 2 and c.isalpha() and c.isascii() for c in codes):
+        print(f"[railway] ALLOWED_COUNTRIES={raw!r} is not two-letter codes or ANY; ignored")
+        return None
+    return list(dict.fromkeys(codes))
+
+
 def _quiet_from_env():
     raw = os.environ.get("QUIET_HOURS", "").strip()
     start = end = None
@@ -120,7 +164,8 @@ def main() -> int:
             minutes = None
     start, end, weekends = _quiet_from_env()
     quiet_set = (start, end, weekends) != (None, None, None)
-    if minutes is None and not quiet_set:
+    countries = _countries_from_env()
+    if minutes is None and not quiet_set and countries is None:
         return 0
     home = Path(os.environ.get("HARVEY_HOME", "."))
     for name in ("harvey.yaml", "harvey.local.yaml", "sellbird.yaml", "sellbird.local.yaml"):
@@ -131,6 +176,8 @@ def main() -> int:
         new = apply(text, minutes) if minutes is not None else text
         if quiet_set:
             new = apply_quiet(new, start, end, weekends)
+        if countries is not None:
+            new = apply_countries(new, countries)
         if new != text:
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_text(new, encoding="utf-8")
@@ -140,6 +187,8 @@ def main() -> int:
         if quiet_set:
             print(f"[railway] {name}: quiet hours {start or '(unchanged)'}-{end or '(unchanged)'}"
                   f"{', weekends quiet' if weekends else ''}")
+        if countries is not None:
+            print(f"[railway] {name}: cold email to {', '.join(countries) if countries else 'any country'}")
     return 0
 
 

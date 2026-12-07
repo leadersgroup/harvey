@@ -20,6 +20,7 @@ mounted at `/data`.
 | `HEARTBEAT_MINUTES` | Minutes between cycles, applied to the config on every boot (30). |
 | `QUIET_HOURS` | Hours Sellbird sleeps, as `17:00-09:00` in `usage.quiet_hours.timezone`, applied on every boot. `00:00-00:00` (same start and end) turns quiet hours off. |
 | `QUIET_WEEKENDS` | `1` to sleep all of Saturday and Sunday too, `0` to work weekends. |
+| `ALLOWED_COUNTRIES` | Countries cold email may go to, applied to the config on every boot: two-letter codes (`US` or `US,CA`), or `ANY` for no country rule. Unset leaves the config as it is. |
 | `ICP_ADD_INDUSTRIES` | Industries to add to `icp.industries` on every boot, separated by `;` (for example `Probate Attorney; Elder Law Attorney`). Ones already listed are skipped; nothing is removed. |
 | `ICP_ADD_GEOGRAPHY` | Places to add to `icp.geography` the same way. `United States` searches each of the 50 states in turn. |
 | `REOON_DAILY_LIMIT` | Most Reoon verification checks per day (UTC). Blank or `0` means no cap. |

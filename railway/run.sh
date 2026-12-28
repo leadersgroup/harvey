@@ -82,7 +82,11 @@ python "$RW/backup.py" --loop &
 touch "$LOG"
 tail -n 0 -F "$LOG" &
 
-trap 'kill "${pids[@]}" 2>/dev/null; exit 1' TERM INT
+# Railway sends SIGTERM to stop the old container on every redeploy and
+# restart. That is a normal stop, so exit 0: a non-zero code here makes
+# Railway report the deploy as crashed. A core process dying on its own
+# (below) still exits 1 so the container restarts.
+trap 'kill "${pids[@]}" 2>/dev/null; wait; exit 0' TERM INT
 wait -n "${pids[@]}"
 echo "[railway] a core process exited; restarting the container"
 kill "${pids[@]}" 2>/dev/null

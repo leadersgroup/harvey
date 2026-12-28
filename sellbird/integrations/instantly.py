@@ -1,5 +1,6 @@
 """Instantly.ai API client for cold email campaigns."""
 
+import os
 import asyncio
 import logging
 import random
@@ -20,6 +21,11 @@ RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 # Explicit timeouts: connect / read / write / pool
 TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
+
+
+def open_tracking_on() -> bool:
+    """INSTANTLY_OPEN_TRACKING=on makes new Instantly campaigns track opens."""
+    return os.environ.get("INSTANTLY_OPEN_TRACKING", "").strip().lower() in ("1", "on", "true", "yes")
 
 class InstantlyClient:
     def __init__(self, api_key: str):
@@ -185,6 +191,11 @@ class InstantlyClient:
             "open_tracking": False,
             "link_tracking": False,
         }
+        if open_tracking_on():
+            # Opens need Instantly's tracking pixel, which only goes in an
+            # HTML email; links stay as written either way.
+            body["text_only"] = False
+            body["open_tracking"] = True
         if daily_limit:
             body["daily_limit"] = daily_limit
         result = await self._request("POST", "/campaigns", body)

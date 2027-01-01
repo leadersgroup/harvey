@@ -27,6 +27,7 @@ unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 python "$RW/set_heartbeat.py"
 python "$RW/set_icp.py"
 python "$RW/set_offer.py"
+python "$RW/set_proof.py"
 
 if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
   if out="$(cd /tmp && timeout 90 claude -p "Reply with the single word OK" 2>&1)"; then

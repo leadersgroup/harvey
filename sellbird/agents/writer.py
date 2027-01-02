@@ -252,9 +252,15 @@ class Writer:
         # Only write for prospects we can actually deliver to. Guessed and
         # invalid addresses are skipped so we don't spend Claude calls (or
         # sending reputation) on mail that will bounce.
+        writable = WRITABLE_EMAIL_STATUSES
+        if not self.is_native and not getattr(
+                self.config.channels.email, "send_to_risky", False):
+            # The Sender won't upload a risky address to Instantly, so a
+            # campaign written for one would strand it.
+            writable = ("verified",)
         prospects_with_email = [
             p for p in new_prospects
-            if p.email and (p.email_status or "guess") in WRITABLE_EMAIL_STATUSES
+            if p.email and (p.email_status or "guess") in writable
         ]
         # Someone at their company already replied: no cold email to write.
         prospects_with_email = [

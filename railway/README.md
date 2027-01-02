@@ -24,6 +24,7 @@ mounted at `/data`.
 | `ICP_ADD_INDUSTRIES` | Industries to add to `icp.industries` on every boot, separated by `;` (for example `Probate Attorney; Elder Law Attorney`). Ones already listed are skipped; nothing is removed. |
 | `ICP_ADD_GEOGRAPHY` | Places to add to `icp.geography` the same way. `United States` searches each of the 50 states in turn. |
 | `PROOF_POINTS` | Client stories or testimonials the writer may use as proof, one per line. Kept in a marked block in `skills/product_knowledge.md`; change the variable to replace them, clear it to remove them. |
+| `SEND_TO_RISKY` | `0` to email only verified addresses, `1` to also email ones a verifier could not confirm. Applied to the config on every boot; unset leaves it as it is. |
 | `REOON_DAILY_LIMIT` | Most Reoon verification checks per day (UTC). Blank or `0` means no cap. |
 | `DASHBOARD_LOGIN_EMAIL` | The one email allowed to sign in to the dashboard. |
 | `DASHBOARD_LOGIN_PASSWORD_HASH` | Its starting password, as a hash from `python railway/login_server.py hash`. |

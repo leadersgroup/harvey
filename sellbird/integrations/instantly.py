@@ -221,6 +221,12 @@ class InstantlyClient:
             "PATCH", f"/campaigns/{campaign_id}", {"daily_limit": daily_limit})
         return result if isinstance(result, dict) else None
 
+    async def set_open_tracking(self, campaign_id: str, on: bool) -> dict | None:
+        """Turn open tracking on or off for a campaign."""
+        result = await self._request(
+            "PATCH", f"/campaigns/{campaign_id}", {"open_tracking": bool(on)})
+        return result if isinstance(result, dict) else None
+
     async def activate_campaign(self, campaign_id: str) -> dict | None:
         """Start a campaign."""
         result = await self._request("POST", f"/campaigns/{campaign_id}/activate", {})

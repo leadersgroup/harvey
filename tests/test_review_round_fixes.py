@@ -149,13 +149,21 @@ async def test_the_daily_limit_is_shared_across_live_campaigns(state):  # noqa: 
     async def set_daily_limit(campaign_id, n):
         set_to[campaign_id] = n
         return {}
+    tracking = {}
+
+    async def set_open_tracking(campaign_id, on):
+        tracking[campaign_id] = on
+        return {}
     sender.instantly.list_campaigns = list_campaigns
     sender.instantly.set_daily_limit = set_daily_limit
+    sender.instantly.set_open_tracking = set_open_tracking
     assert await sender._share_daily_limit(extra=1) == 10   # 4 live + the new one
+    assert tracking == {f"i{i}": False for i in range(4)}   # setting off: live campaigns stop tracking opens
     assert set_to == {f"i{i}": 10 for i in range(4)}        # the finished one is left alone
     set_to.clear()
+    tracking.clear()
     await sender._share_daily_limit(extra=1)
-    assert set_to == {}                                     # unchanged: not patched again
+    assert set_to == {} and tracking == {}                  # unchanged: not patched again
 
 
 def test_native_sends_fill_instantlys_sender_tag_with_the_persona():
@@ -221,7 +229,7 @@ async def test_a_top_up_uploads_only_the_newcomers_and_keeps_the_emails(state): 
         return call
     sender.instantly.get_campaign = get_campaign
     for name in ("set_campaign_emails", "add_leads", "activate_campaign", "list_campaigns",
-                 "set_daily_limit"):
+                 "set_daily_limit", "set_open_tracking"):
         setattr(sender.instantly, name, await record(name))
     await sender.run()
     names = [c[0] for c in calls]

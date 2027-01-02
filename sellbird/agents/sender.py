@@ -24,7 +24,7 @@ from sellbird.config import (
 )
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
-from sellbird.integrations.instantly import InstantlyClient
+from sellbird.integrations.instantly import InstantlyClient, open_tracking_on
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS, get_mail_provider
 from sellbird.integrations.precleared import PreclearedClient, clear_hold, record_hold
 from sellbird.integrations.signature import signature_problem
@@ -96,6 +96,7 @@ def instantly_name(name: str) -> str:
     name = (name or "").strip()
     return name if name.lower().startswith("harvey") else INSTANTLY_PREFIX + name
 DAILY_SHARE_KEY = "instantly_daily_share:"
+OPEN_TRACKING_KEY = "instantly_open_tracking:"
 BOUNCE_COUNT_KEY = "bounce_count"
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
@@ -404,7 +405,26 @@ class Sender:
             if await self.instantly.set_daily_limit(campaign_id, share) is not None:
                 await self.state.set_setting(key, str(share))
                 logger.info(f"Sender: Instantly campaign {campaign_id} may send {share} a day.")
+        await self._sync_open_tracking(live)
         return share
+
+    async def _sync_open_tracking(self, live: list[str]):
+        """Keep open tracking on Harvey's live campaigns matching INSTANTLY_OPEN_TRACKING,
+        so turning the setting off also stops campaigns that already track opens (each open
+        otherwise reaches the HubSpot sync as if the lead had replied)."""
+        want = "on" if open_tracking_on() else "off"
+        for campaign_id in live:
+            key = OPEN_TRACKING_KEY + campaign_id
+            if await self.state.get_setting(key) == want:
+                continue
+            try:
+                done = await self.instantly.set_open_tracking(campaign_id, want == "on")
+            except Exception as e:
+                logger.warning(f"Sender: couldn't turn open tracking {want} for {campaign_id}: {e}")
+                continue
+            if done is not None:
+                await self.state.set_setting(key, want)
+                logger.info(f"Sender: open tracking {want} for Instantly campaign {campaign_id}.")
 
     def _validate_sequence(self, campaign) -> bool:
         """Never deploy a broken or empty sequence."""

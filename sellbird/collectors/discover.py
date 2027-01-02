@@ -21,6 +21,8 @@ already learned.
 """
 
 import asyncio
+import json
+import os
 import time
 import base64
 import logging
@@ -658,7 +660,10 @@ class DataForSEOListings(DiscoveryProvider):
             "order_by": ["rating.votes_count,desc"],
         }
         if query.category:
-            payload["categories"] = [query.category]
+            # Several categories travel as one comma-separated value; the
+            # API takes up to 10 in one request.
+            payload["categories"] = [c.strip() for c in query.category.split(",")
+                                     if c.strip()][:10]
         else:
             payload["title"] = query.term
         if query.coordinate:
@@ -1621,10 +1626,12 @@ class DiscoveryReport:
     run_id: str = ""
     errors: list[str] = field(default_factory=list)
     stopped: str = ""
+    skipped_recent: int = 0  # searches skipped: already paid for recently
 
     def as_dict(self) -> dict:
         return {
             "provider": self.provider, "queries": self.queries,
+            "skipped_recent": self.skipped_recent,
             "queries_ran": self.queries_ran,
             "queries_succeeded": self.queries_succeeded,
             "estimated_cost": round(self.estimated_cost, 4),
@@ -1742,6 +1749,56 @@ def preset_problem(preset: str, provider_key: str, config=None) -> str | None:
     return None
 
 
+SKIP_RECENT_DAYS = 30
+
+
+def listing_categories(config) -> list[str]:
+    """Google categories for a listings pull: icp.listing_categories, else
+    DISCOVER_LISTING_CATEGORIES (comma or semicolon separated)."""
+    cats = list(getattr(config.icp, "listing_categories", []) or [])
+    if not cats:
+        raw = os.environ.get("DISCOVER_LISTING_CATEGORIES", "")
+        cats = [c for c in re.split(r"[,;\n]", raw)]
+    out = []
+    for c in cats:
+        slug = re.sub(r"[^a-z0-9]+", "_", c.strip().lower()).strip("_")
+        if slug and slug not in out:
+            out.append(slug)
+    return out[:10]
+
+
+def category_queries(config, categories: list[str], cities: list[str] | None = None,
+                     limit: int = 1000) -> list[DiscoveryQuery]:
+    """One listings search per place covering every category at once."""
+    icp = config.icp
+    places = cities if cities is not None else list(icp.geography) or [""]
+    coords = getattr(icp, "geo_coordinates", {}) or {}
+    label = " / ".join(c.replace("_", " ") for c in categories)
+    return [
+        DiscoveryQuery(term=label, location=place, category=",".join(categories),
+                       coordinate=coords.get(place, ""), limit=limit)
+        for place in places
+    ]
+
+
+def query_key(query: DiscoveryQuery) -> str:
+    """The identity of a search, for "already paid for this one"."""
+    return json.dumps([query.term.strip().lower(), query.location.strip().lower(),
+                       query.category, query.preset, int(query.depth), int(query.limit)])
+
+
+def query_spec(query: DiscoveryQuery) -> dict:
+    return {"term": query.term, "location": query.location, "category": query.category,
+            "coordinate": query.coordinate, "depth": query.depth, "limit": query.limit,
+            "preset": query.preset}
+
+
+def query_from_spec(spec: dict) -> DiscoveryQuery:
+    return DiscoveryQuery(**{k: spec[k] for k in
+                             ("term", "location", "category", "coordinate",
+                              "depth", "limit", "preset") if k in spec})
+
+
 def build_queries(config, cities: list[str] | None = None,
                   depth: int = 30, limit: int = 100, preset: str = "") -> list[DiscoveryQuery]:
     """Turn the configured ICP into a concrete query list.
@@ -1793,6 +1850,9 @@ async def run_discovery(
     queries: list[DiscoveryQuery] | None = None,
     max_spend: float = 1.0,
     dry_run: bool = False,
+    skip_recent_days: int | None = None,
+    resumed_from: str = "",
+    skip_run_ids: list[str] | None = None,
 ) -> DiscoveryReport:
     """Discover businesses and record what was learned about them.
 
@@ -1809,9 +1869,29 @@ async def run_discovery(
         raise ValueError(f"unknown discovery provider: {provider_key!r}")
 
     queries = queries or build_queries(config)
+    # A search already paid for recently is skipped: rerunning a pull that
+    # stopped part-way picks up where it left off instead of buying the
+    # same results twice.
+    # Only for business listings by default: a search-results provider is
+    # rerun on purpose to track ranks over time. A resumed run skips what its
+    # own earlier attempt finished, whatever the provider.
+    if skip_recent_days is None:
+        skip_recent_days = SKIP_RECENT_DAYS if provider.kind == "listings" else 0
+    skipped = 0
+    done: set[str] = set()
+    if skip_recent_days and provider.estimate(queries) > 0:
+        done |= await state.recent_discovery_keys(provider_key, skip_recent_days)
+    if skip_run_ids:
+        done |= await state.discovery_keys_for_runs(provider_key, skip_run_ids)
+    if done:
+        if True:
+            kept = [q for q in queries if query_key(q) not in done]
+            skipped = len(queries) - len(kept)
+            queries = kept
     if provider.needs_coordinates:
         queries = await resolve_coordinates(state, queries)
     report = DiscoveryReport(provider=provider_key, queries=len(queries))
+    report.skipped_recent = skipped
     report.estimated_cost = provider.estimate(queries)
 
     if dry_run:
@@ -1843,9 +1923,18 @@ async def run_discovery(
         report.stopped = "no confirmed signals"
         return report
 
+    if not queries:
+        report.stopped = ("nothing left to run: every search was already done "
+                          "recently" if skipped else "no queries")
+        return report
+
     report.run_id = await state.start_run(
         "discover", provider=provider_key,
-        params={"queries": len(queries), "estimate": report.estimated_cost},
+        params={"queries": len(queries), "estimate": report.estimated_cost,
+                "skipped_recent": skipped, "max_spend": max_spend,
+                "resumed_from": resumed_from,
+                # The full list, so a run cut off by a restart can continue.
+                "spec": [query_spec(q) for q in queries]},
     )
 
     # Resolved once per run, not per result: the list may live in a file, and
@@ -1881,6 +1970,9 @@ async def run_discovery(
                     provider.remaining_budget = max(0.0, max_spend - report.actual_cost)
                     found = await provider.fetch(client, env, query)
                     report.queries_succeeded += 1
+                    if not provider.last_error:
+                        await state.mark_discovery_done(
+                            provider_key, query_key(query), report.run_id, len(found))
                 except ProviderExhausted as e:
                     logger.warning("discover: %s stopped: %s", provider_key, e)
                     report.stopped = str(e)
@@ -1894,6 +1986,10 @@ async def run_discovery(
                     continue
                 finally:
                     report.actual_cost += provider.last_cost
+                    await state.update_run_progress(
+                        report.run_id,
+                        report.new_companies + report.known_companies,
+                        report.actual_cost)
 
                 if provider.last_error:
                     report.errors.append(f"{query.keyword()}: {provider.last_error}")

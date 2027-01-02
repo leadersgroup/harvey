@@ -538,6 +538,19 @@ MIGRATIONS: list[str] = [
     -- knows about the recipient. Empty until then.
     ALTER TABLE prospects ADD COLUMN timezone TEXT DEFAULT '';
     """,
+    # ── v15: discovery searches already paid for, so a rerun skips them ──
+    """
+    -- One row per completed search: the provider plus the search itself
+    -- (term, place, category, preset, depth, limit) as a stable key.
+    CREATE TABLE IF NOT EXISTS discovery_done (
+        provider TEXT NOT NULL,
+        query_key TEXT NOT NULL,
+        run_id TEXT DEFAULT '',
+        found INTEGER DEFAULT 0,
+        done_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (provider, query_key)
+    );
+    """,
 ]
 
 BRAIN_PROVIDERS = ("claude", "codex")
@@ -2082,6 +2095,74 @@ class StateManager:
                 (status, int(records), float(cost_usd), error[:500], run_id),
             )
             await db.commit()
+
+    async def update_run_progress(self, run_id: str, records: int, cost_usd: float):
+        """Keep a running run's spend current, so a run killed mid-way still
+        says what it cost (and a resume knows what budget is left)."""
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE runs SET records = ?, cost_usd = ? WHERE id = ?",
+                (int(records), float(cost_usd), run_id),
+            )
+            await db.commit()
+
+    async def set_run_status(self, run_id: str, status: str, error: str = ""):
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE runs SET status = ?, error = ?, "
+                "ended_at = COALESCE(ended_at, CURRENT_TIMESTAMP) WHERE id = ?",
+                (status, error[:500], run_id),
+            )
+            await db.commit()
+
+    async def running_runs(self, stage: str) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM runs WHERE stage = ? AND status = 'running' "
+                "ORDER BY started_at DESC", (stage,)
+            ) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def mark_discovery_done(self, provider: str, query_key: str,
+                                  run_id: str = "", found: int = 0):
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO discovery_done (provider, query_key, run_id, found, done_at) "
+                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(provider, query_key) DO UPDATE SET run_id = excluded.run_id, "
+                "found = excluded.found, done_at = excluded.done_at",
+                (provider, query_key, run_id, int(found)),
+            )
+            await db.commit()
+
+    async def recent_discovery_keys(self, provider: str, days: int) -> set[str]:
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT query_key FROM discovery_done WHERE provider = ? "
+                "AND done_at >= datetime('now', ?)",
+                (provider, f"-{int(days)} days"),
+            ) as cursor:
+                return {r[0] for r in await cursor.fetchall()}
+
+    async def discovery_keys_for_runs(self, provider: str, run_ids) -> set[str]:
+        ids = [r for r in run_ids if r]
+        if not ids:
+            return set()
+        marks = ",".join("?" * len(ids))
+        async with self._connect() as db:
+            async with db.execute(
+                f"SELECT query_key FROM discovery_done WHERE provider = ? "
+                f"AND run_id IN ({marks})", (provider, *ids),
+            ) as cursor:
+                return {r[0] for r in await cursor.fetchall()}
+
+    async def get_run(self, run_id: str) -> dict | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
 
     async def sweep_stale_runs(self, older_than_hours: int = 6) -> int:
         """A killed collector can't close its own run — never trust it to."""

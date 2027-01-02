@@ -75,6 +75,12 @@ class ICPConfig(BaseModel):
     # Each variant runs in every city alongside the industry itself, so the
     # estimate grows with it. Empty → each industry is its own one search.
     keyword_variants: dict[str, list[str]] = {}
+    # Google Business categories for the listings source, e.g.
+    #   ["estate_planning_attorney", "elder_law_attorney"]
+    # When set, a listings pull searches by category (one request per place,
+    # up to 10 categories each) instead of matching the industry phrase
+    # against business names, which finds few firms.
+    listing_categories: list[str] = []
 
 
 class WarmupConfig(BaseModel):

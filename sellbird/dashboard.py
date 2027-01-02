@@ -1773,13 +1773,22 @@ _discovery_kind = "discover"   # or "profile": reading sites has no stop switch
 
 
 def _discovery_queries(body: dict, config):
-    from sellbird.collectors.discover import build_queries, preset_problem
+    from sellbird.collectors.discover import (build_queries, category_queries,
+                                              listing_categories, preset_problem)
 
     preset = str(body.get("preset") or "")
-    problem = preset_problem(preset, str(body.get("provider") or ""), config=config)
+    provider = str(body.get("provider") or "")
+    problem = preset_problem(preset, provider, config=config)
     if problem:
         raise ValueError(problem)
     cities = [c.strip() for c in (body.get("cities") or []) if c.strip()] or None
+    if provider == "dataforseo_listings" and not preset:
+        # Google categories find far more firms than matching the industry
+        # phrase against business names.
+        cats = listing_categories(config)
+        if cats:
+            return category_queries(config, cats, cities=cities,
+                                    limit=int(body.get("limit") or 1000))
     return build_queries(
         config, cities=cities,
         depth=int(body.get("depth") or 30),
@@ -1829,15 +1838,112 @@ async def estimate_discovery(request: Request):
             queries = _discovery_queries(body, load_config())
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
+        from sellbird.collectors.discover import query_key
+        state = _state()
+        await state.init_db()
+        skipped = 0
+        if PROVIDERS[provider].estimate(queries) > 0:
+            done = await state.recent_discovery_keys(provider, 30)
+            kept = [q for q in queries if query_key(q) not in done]
+            skipped, queries = len(queries) - len(kept), kept
         return {
             "provider": provider,
             "queries": [q.keyword() for q in queries],
             "query_count": len(queries),
+            "skipped_recent": skipped,
             "estimated_cost": round(estimate_cost(provider, queries), 4),
             "free": PROVIDERS[provider].estimate(queries) == 0,
         }
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+async def _resume_interrupted_discovery() -> str:
+    """A pull cut off by a restart or deploy continues on its own.
+
+    Every discover run still marked 'running' when the dashboard starts died
+    with the old process. The newest one, if it started in the last day and
+    has budget left, is run again from its saved query list; searches it
+    already paid for are skipped.
+    """
+    global _discovery_task, _discovery_report, _discovery_kind
+    from sellbird.collectors.discover import PROVIDERS, query_from_spec
+    from sellbird.config import load_config
+    from sellbird.pipeline import run_prospecting
+
+    state = _state()
+    await state.init_db()
+    runs = await state.running_runs("discover")
+    if not runs:
+        return ""
+    for run in runs:
+        await state.set_run_status(run["id"], "interrupted",
+                                   "stopped by a restart")
+    if await state.get_setting("discovery_paused"):
+        return "paused"
+    latest = runs[0]
+    try:
+        params = json.loads(latest.get("params_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        params = {}
+    spec = params.get("spec") or []
+    provider = latest.get("provider") or ""
+    started = _parse_ts(latest.get("started_at"))
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if not spec or provider not in PROVIDERS or not started \
+            or (now - started).total_seconds() > 86400:
+        return "not resumable"
+    queries = [query_from_spec(q) for q in spec]
+    # The run and the attempts it continued: their finished searches are
+    # skipped, and their spend counts against the original cap.
+    lineage, spent, cur = [latest["id"]], float(latest.get("cost_usd") or 0), params
+    while cur.get("resumed_from") and len(lineage) < 10:
+        prev = await state.get_run(cur["resumed_from"])
+        if not prev:
+            break
+        lineage.append(prev["id"])
+        spent += float(prev.get("cost_usd") or 0)
+        try:
+            cur = json.loads(prev.get("params_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            break
+    cap = float(cur.get("max_spend") or params.get("max_spend") or 0)
+    budget = cap - spent
+    if budget <= 0.01:
+        return "no budget left"
+    config = load_config()
+    _discovery_kind = "discover"
+
+    async def _go():
+        global _discovery_report
+        try:
+            result = await run_prospecting(state, config, provider, queries,
+                                           max_spend=budget, resumed_from=latest["id"],
+                                           skip_run_ids=lineage)
+            _discovery_report = {
+                **(result.discover or {}),
+                "profiled_companies": result.profiled_companies,
+                "profile_observations": result.profile_observations,
+                "errors": result.errors,
+            }
+        except Exception as exc:
+            logger.exception("resumed discovery run failed")
+            _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
+
+    _discovery_report = None
+    _discovery_task = asyncio.create_task(_go())
+    logger.info("discover: resuming run %s (%s, $%.2f left)", latest["id"], provider, budget)
+    return "resumed"
+
+
+@app.on_event("startup")
+async def _startup_resume_discovery():
+    if os.environ.get("DISCOVERY_AUTO_RESUME", "1") in ("0", "off", "false"):
+        return
+    try:
+        await _resume_interrupted_discovery()
+    except Exception:
+        logger.exception("could not resume an interrupted discovery run")
 
 
 @app.post("/api/discover/run")
